@@ -1,107 +1,313 @@
-# 東京觀光行程 OR 專案說明
+# 東京觀光行程最佳化（OR）— 期末專案
 
-東京觀光行程 **OR 模型**專案：依使用者選定的景點、預算與偏好，計算捷運行程的最佳造訪順序。
+本專案實作一個**東京觀光行程最佳化模組**。使用者輸入起點、終點、想去的景點、出發時間、結束時間、預算與偏好後，系統會使用 **OR 模型**計算景點**造訪順序**，並輸出每段移動時間、票價、轉乘次數、擁擠程度與天氣影響等資訊。
 
-靜態資料在 `data/OR_data/`；求解程式在 `or_model/`，由 `optimize_trip()` 讀取 CSV 後輸出排序結果。
+**本系統不是景點推薦系統**（不從 800+ 景點中幫你「挑哪些值得去」），而是**景點排序最佳化模組**：在**使用者已選定**的景點集合中，找出整體移動成本較低的拜訪順序與捷運路線摘要。
 
 ```
 期末專案/
-├── README.md              ← 本文件
-├── data/OR_data/          ← 靜態 CSV
-├── or_model/              ← 成本矩陣 + TSP 求解
-├── schemas/trip_request.json   ← UI → OR 請求格式（JSON Schema）
-├── run_or_demo.py         ← 本地 demo
-└── output_or_demo.json    ← demo 輸出範例（執行後產生）
+├── README.md                   ← 本文件
+├── data/OR_data/               ← 靜態參考 CSV
+├── or_model/                   ← 成本矩陣 + Open TSP 求解
+├── schemas/trip_request.json   ← UI → OR 請求格式
+├── run_or_demo.py              ← 本地 demo
+└── output_or_demo.json         ← demo 輸出（執行後產生）
 ```
 
 ---
 
-## 1. 系統架構與分工
+## Problem Statement
+
+旅遊者在規劃東京一日行程時，往往需要同時考慮：
+
+- 景點**順序**（先去哪、後去哪）
+- 捷運**移動時間**與**轉乘次數**
+- **交通費**
+- 車站**擁擠程度**
+- **天氣**與戶外景點的不便
+- 總行程**時間窗**與**預算**上限
+
+若只靠直覺或地圖上的直線距離排序，容易忽略「繞路、轉乘、等車、雨天步行」等整體成本，導致實際旅途更累、更貴或更擠。
+
+因此本專案將問題建模為：
+
+| 項目 | 說明 |
+|------|------|
+| 輸入 | 使用者**已選定**的景點清單 + 起訖站 + 時間窗 + 預算 + 偏好權重 |
+| OR 的任務 | 決定景點**拜訪順序**（Open TSP） |
+| 不做的事 | 不從全庫景點中自動篩選子集；不產生自然語言導覽 |
+| 目標 | 降低**加權移動成本**（時間、票價、擁擠、下雨懲罰的折衷） |
+
+---
+
+## 系統架構與分工
 
 ```
 使用者（UI）
     │  POST JSON（景點、預算、偏好）
     ▼
-OR 模組（or_model/）          ← 本專案：算「最佳順序 + 捷運段」
-    │  JSON 結果（順序、每段時間/票價/路線）
+OR 模組（or_model/）          ← 算最佳順序 + 每段捷運 leg
+    │  JSON 結果
     ▼
-AI 說明層（另一位同學）        ← 只解釋，不應重新發明路線
-    │  自然語言說明
+AI 說明層                     ← 解釋 OR 輸出（不應改順序）
     ▼
 使用者
 ```
 
-| 層級 | 責任 | 不負責 |
-|------|------|--------|
-| UI | 選景點、輸入時間/預算/偏好 | 不算最短路徑 |
-| OR | 在約束下排順序、算捷運 leg | 不產生自然語言 |
-| AI | 依 OR 輸出解釋原因 | 不修改 `ordered_attraction_ids` |
+| Layer | Responsibility | Not Responsible For |
+|-------|----------------|---------------------|
+| UI | 選景點、收集起訖站、時間、預算、偏好 | 不計算路線或排序 |
+| OR | 最佳化造訪順序、計算每段 leg 的時間/票價/路線 | 不產生自然語言 |
+| AI | 依 OR 結果向使用者解釋「為何此順序」 | 不修改 `ordered_attraction_ids` |
 
 ---
 
-## 2. 資料檔案一覽（`data/OR_data/`）
+## OR Formulation
 
-| 檔案 | 筆數（約） | 用途 |
-|------|------------|------|
-| `attractions.csv` | 801 | 景點候選主表（ID、座標、類別、評分等） |
-| `attraction_station_access.csv` | 801 | 景點 ↔ 最近捷運站：步行時間、壓力分數 |
-| `station_info.csv` | 186 | 車站主表（Tokyo Metro 為主） |
-| `station_pair_routes.csv` | 84,390 | **任意兩站**最短路：時間、轉乘次數、路徑 |
-| `station_pair_fares.csv` | 84,390 | 站對站票價（日圓） |
-| `station_graph_edges.csv` | 798 | 鄰接圖（相鄰站 + 轉乘邊），進階用途 |
-| `station_crowd_by_time.csv` | 5,082 | 車站 × 時段擁擠 proxy（非實際人流） |
-| `train_frequency_by_time.csv` | 28,421 | 車站 × 時段等車時間、班次 |
-| `weather_daily.csv` | 731 | 每日天氣（雨量、炎熱等） |
-| `data_quality_report.md` | — | 欄位來源、NA、proxy 說明 |
+本問題為 **Open TSP（開放式旅行推銷員問題）**：路徑從指定起點站出發，造訪每個選定景點恰好一次，最後抵達指定終點站；**不需要**回到起點（與傳統 closed TSP 不同）。
 
-### 2.1 景點與壓力分數
+> 公式以 `text` 程式碼區塊撰寫，在 GitHub / Cursor Preview 均可正常顯示。
 
-- `attractions.csv` 來自 ~800 筆 POI 候選清單；**每次求解只使用使用者選的子集**。
-- `access_walk_time_min = distance_to_station_m / 60`（步行 1 m/s，60 m = 1 分鐘）。
-- `pressure_score` 來自 `tourism_pressure_index`，為**相對人潮壓力 proxy**，不是實際人數。
+### Sets / Nodes
 
-### 2.2 路網與時間
+節點集合 `V = {0, 1, …, n−1}`，其中 `n = |選定景點| + 2`：
 
-- `station_pair_routes.csv`：291 站完整 OD 矩陣；欄位 `in_train_time_min`、`transfer_time_min`、`transfer_count`、`route_path`。
-- 同站（例如 `G16 → G16`）在 routes 表內**沒有列**；OR 程式內視為「零捷運、僅步行」。
-- 站間時間為**靜態**；時段差異透過 `train_frequency`（等車）與 `station_crowd`（擁擠）補強，而非逐時改寫站間行車時間。
+| 節點 | 類型 | 說明 |
+|------|------|------|
+| `0` | Start node | 使用者指定起點站 `start_station_id` |
+| `1, …, n−2` | Attraction nodes | 使用者選定的景點 |
+| `n−1` | End node | 使用者指定終點站 `end_station_id` |
 
-### 2.3 資料限制（建模時須知道）
+### Decision Variable
+
+```text
+x_ij = 1   if the route directly travels from node i to node j
+x_ij = 0   otherwise
+
+∀ i, j ∈ V,  i ≠ j
+```
+
+中文：`x_ij = 1` 代表路線中**存在**「從 i 直接走到 j」這一段弧；否則為 0。
+
+（實作上未建立 MILP 的 `x_ij` 變數，而以 TSP 演算法求等價路徑；見 [求解器設計]。）
+
+### Objective Function
+
+```text
+minimize    Σ_{i∈V} Σ_{j∈V, j≠i}  c_ij · x_ij
+```
+
+模型選出一組弧，使整條路徑的**加權總成本**最小。每一段 `c_ij` 為單段移動的綜合成本（見下）。
+
+### Arc Cost
+
+對每一對節點 `(i, j)`，預先計算：
+
+```text
+c_ij = w_time × T_ij + w_fare × fare_ij + w_crowd × crowd_ij × 60 + rain_penalty_ij
+```
+
+**`T_ij` 是什麼？**  
+`T_ij` 表示從節點 i 走到節點 j 這一段的**移動時間（分鐘）**，會乘上 `w_time` 進入目標函數，也會在求解後加總成 `travel_time_min`。它不是票價或擁擠分數本身，而是「這一段路上大概要花多久」的估計。
+
+**`T_ij` 由四部分加總：**
+
+| 項 | 內容 |
+|----|------|
+| `walk_ij` | 景點與最近捷運站之間的步行（下雨時會放大） |
+| `metro_ij` | 捷運車上 + 轉乘時間，以及下方的**超轉乘軟懲罰** |
+| `wait_ij` | 依時段估計的等車時間（`train_frequency_by_time`） |
+| `outdoor_ij` | 雨天且目的地為戶外景點時的額外分鐘（目前約 15 分） |
+
+**什麼是「超轉乘軟懲罰」？**
+
+- `tc_ij`：該段捷運路線的轉乘次數（來自 `station_pair_routes.transfer_count`）
+- `K`：使用者設定的 `max_transfers`（例如 3，代表「希望不要轉太多趟」）
+
+若實際轉乘次數 **超過** `K`，程式**不會**禁止這條路（那是硬限制），而是在 `metro_ij` 上**多加時間**：
+
+```text
+額外分鐘 = 12 × max(0, tc_ij − K)
+```
+
+| 情況 | 額外懲罰 |
+|------|----------|
+| `tc_ij ≤ K` | 0 分鐘 |
+| `tc_ij = 4`, `K = 3` | 12 分鐘 |
+| `tc_ij = 5`, `K = 3` | 24 分鐘 |
+
+這稱為 **軟性（soft）** 限制：路仍可走，但 `T_ij` 變大 → `c_ij` 變高 → TSP 傾向選轉乘較少的順序。`12` 為實作常數（非官方轉乘時間），見 `or_model/cost_matrix.py`。
+
+其中 `T_ij` 再分解為：
+
+```text
+T_ij = walk_ij + metro_ij + wait_ij + outdoor_ij
+
+metro_ij = train_ij + transfer_ij + 12 × max(0, tc_ij − K)    ← 超轉乘軟懲罰
+```
+
+| 符號 | 意義 | 單位 / 範圍 |
+|------|------|-------------|
+| `T_ij` | 從 i 到 j 的總移動時間（含步行、捷運、等車、戶外懲罰、轉乘軟懲罰） | 分鐘 |
+| `fare_ij` | 該段捷運票價 | 日圓 |
+| `crowd_ij` | 起迄站平均擁擠分數（proxy） | 0～1 |
+| `rain_penalty_ij` | 雨天額外懲罰（`avoid_rain` 時） | 加在 `c_ij` |
+| `w_time, w_fare, w_crowd` | 使用者偏好權重 | `preferences` |
+| `tc_ij` | 該段轉乘次數 | 整數 |
+| `K` | `max_transfers` 偏好上限 | 整數 |
+
+`T_ij` includes walking time, metro time, waiting time, transfer soft penalty, and outdoor rain penalty when applicable.
+
+`c_ij` 由**時間、票價、擁擠、下雨**四類成本加權加總而成；TSP 比較的是這個單一數值，而非單獨最小化時間或票價。
+
+若 `(i, j)` 無可行捷運路徑，視為 `c_ij = +∞`（程式中以 `1e6` 表示）。
+
+### Route Constraints（路徑結構）
+
+概念上需滿足：
+
+- 每個景點節點**恰好造訪一次**
+- 每個景點有一條**進入弧**與一條**離開弧**
+- 起點只有**離開弧**（不在路徑中間被進入）
+- 終點只有**進入弧**（不在路徑中間被離開）
+- **Open TSP**：起點 ≠ 終點時，不要求回到起點
+
+形式化（與程式一致）：
+
+```text
+(1)  Σ_j x_0j = 1                         （自起點出發一次）
+(2)  Σ_i x_i,n-1 = 1                      （進入終點一次）
+(3)  Σ_j x_ij = Σ_k x_ki = 1              ∀ 景點 i ∈ {1,…,n−2}
+(4)  x_ij ∈ {0, 1}
+```
+
+### Post-Solve Feasibility（時間與預算）
+
+**目前總行程時間與總預算不是 TSP 求解器內部的硬限制（hard constraint）**，而是求解完成後的 **post-solve feasibility check**：
+
+1. 先求出使 `Σ c_ij x_ij` 最小的景點順序  
+2. 再加總實際 `t_ij`（移動時間）、各景點停留 `d_k`、總票價 `fare_ij`  
+3. 檢查是否超過使用者設定的 time window（`end_time − start_time`）與 `budget_yen`
+
+```text
+(5)  Σ_{i,j} t_ij x_ij + Σ_{k∈A} d_k  ≤  T_max    （總移動 + 停留）
+(6)  Σ_{i,j} fare_ij x_ij  ≤  B                   （總票價）
+```
+
+若違反 (5) 或 (6)：
+
+- 系統**仍回傳**該加權成本最低的排序  
+- `status` 標記為 `optimal_with_violation`  
+- `constraints.binding` 列出 `"time"` 和/或 `"budget"`（違反項目）
+
+**請勿理解為「模型保證不超時、不超預算」。**
+
+### 程式對應
+
+| 數學 | 程式 |
+|------|------|
+| `c_ij`, `t_ij`, `fare_ij` | `or_model/cost_matrix.py` → `build_problem()` |
+| `min Σ c_ij x_ij` | `or_model/tsp_solver.py` → `solve_tsp()` |
+| Post-solve (5)(6) | `or_model/optimizer.py` → `optimize_trip()` |
+
+---
+
+## Modeling Assumptions
+
+以下為目前模型的明確假設與限制，供報告與評分參考：
+
+- Each attraction is connected to its **nearest station** only, via `attraction_station_access.csv`（hub-and-spoke）.
+- Walking speed is assumed to be approximately **1 m/s**（`access_walk_time_min = distance_m / 60`）.
+- Station-to-station travel time is **static**（`station_pair_routes.csv`），不隨行程推進逐段更新。
+- Waiting time is estimated from `train_frequency_by_time.csv` using the **request `start_time`** mapped to one `time_slot`；**不會**在每段 leg 後動態更新時段。
+- Crowd score is a **proxy**（official heatmap 1–6 正規化），not real-time passenger count；缺值視為 0。
+- Weather is **daily**（`weather_daily.csv`），not hourly；rain mainly affects walking multiplier and outdoor attraction penalty.
+- Transfer limit `max_transfers` is a **soft penalty**（每超過 1 次轉乘 +12 分鐘），not a hard ban on arcs.
+- **All selected attractions must be visited**；the model does not skip attractions or choose a subset.
+- No integration with **real-time transit API** or **real-time weather API**.
+- Some OD rows or fare entries are simplified or precomputed offline for demonstration.
+
+---
+
+## Data Sources and Processing
+
+靜態資料目錄：`data/OR_data/`。詳細品質說明見 `data/OR_data/data_quality_report.md`。
+
+### 資料類型
+
+| 類型 | 檔案 | 說明 |
+|------|------|------|
+| 靜態參考 | `attractions.csv` | 景點基本資料（~801 筆候選） |
+| 靜態參考 | `attraction_station_access.csv` | 景點與最近車站、步行時間、壓力分數 |
+| 靜態參考 | `station_info.csv` | 車站基本資料（Tokyo Metro 為主） |
+| 加工矩陣 | `station_pair_routes.csv` | 站對站最短路：時間、轉乘、`route_path`（84,390 列） |
+| 加工矩陣 | `station_pair_fares.csv` | 站對站票價（與 routes 對齊） |
+| Proxy / 時段 | `train_frequency_by_time.csv` | 各時段等車時間估計 |
+| Proxy / 時段 | `station_crowd_by_time.csv` | 各時段車站擁擠分數（非實際人流） |
+| 情境 / 每日 | `weather_daily.csv` | 每日雨量、炎熱等（非逐時 API） |
+| 進階 | `station_graph_edges.csv` | 鄰接圖（相鄰站 + 轉乘邊） |
+
+- **Static reference**：景點、車站、接入距離。  
+- **Precomputed pairwise matrices**：`station_pair_routes` / `station_pair_fares` 供 OR 直接查表建 `c_ij`。  
+- **Proxy / simplified**：擁擠 heatmap、等車估計、部分票價為規則計算。  
+- **Not used in runtime**：無即時大眾運輸或即時天氣 API。
+
+Some data fields are simplified or approximated for modeling and demonstration purposes. Therefore, the output should be interpreted as a **planning aid** rather than an exact real-time navigation result.
+
+### 資料注意事項
 
 | 項目 | 說明 |
 |------|------|
-| 擁擠 | 僅部分車站有 `station_crowd`；缺值在程式中當 0 |
-| 天氣 | 僅**日**層級，無逐時天氣 |
-| 景點接駁 | 每景點只連**最近一站**（hub-and-spoke） |
-| 異常 OD | 少數列 `in_train_time_min=0` 且 `fare=0`；程式會視為不可行弧 |
+| 路網規模 | `station_pair_routes` 含 **291 站**；`station_info` 約 186 站，以 routes 為準 |
+| 同站移動 | `G16→G16` 等不在 routes 表；程式視為零捷運、僅步行 |
+| 擁擠覆蓋 | 僅部分車站有 crowd 資料 |
+| 異常 OD | 少數 `in_train=0` 且 `fare=0` 列視為不可行 |
 
 ---
 
-## 3. 如何執行 OR 模型（本地）
+## 求解器設計（Solver Design）
 
-### 3.1 環境
+雖然本問題可以用二元變數 `x_ij` 建成 **MILP** 並交給 **Gurobi** 或 **OR-Tools** 求解，目前實作採**兩階段**設計：
+
+1. **Cost construction**：`cost_matrix.py` 建立 pairwise `c_ij`  
+2. **Route optimization**：`tsp_solver.py` 解 Open TSP  
+
+| 選定景點數 | 方法 | 說明 |
+|------------|------|------|
+| ≤ 8（中間節點） | 精確枚舉 | `itertools.permutations`，保證該規模下最優 |
+| > 8 | 啟發式 | 最近鄰 + 2-opt |
+
+這是完整的 **OR formulation**，只是 solver implementation 較輕量，重點在展示「資料 → 成本矩陣 → 組合最佳化」流程。若課程或專案要求，可將同一 formulation 改寫為 Gurobi MILP，輸入輸出介面（`trip_request` JSON）可沿用。
+
+**未使用 Gurobi / CPLEX / OR-Tools**（目前依賴 `numpy`、`pandas` 即可執行 demo）。
+
+---
+
+## 如何執行（How to Run）
+
+### 環境
 
 ```bash
 cd 期末專案
 python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -r requirements.txt   # numpy, pandas
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt    # numpy, pandas
 ```
 
-### 3.2 Demo
+### Demo
 
 ```bash
 python run_or_demo.py
 ```
 
-會呼叫 `or_model.optimize_trip()`，並將結果寫入 `output_or_demo.json`。
+輸出寫入 `output_or_demo.json`。
 
-### 3.3 程式內呼叫
+### 程式內呼叫
 
 ```python
 from or_model import optimize_trip
 
-request = {
+result = optimize_trip({
     "trip_date": "2024-06-15",
     "day_type": "holiday",
     "start_time": "09:00",
@@ -119,274 +325,85 @@ request = {
         "crowd_weight": 0.3,
         "avoid_rain": True,
         "max_transfers": 3,
-        "include_wait_time": True,
     },
-}
-
-result = optimize_trip(request)
-print(result["ordered_attraction_names"])
+})
 ```
-
-### 3.4 程式碼位置
 
 | 步驟 | 檔案 | 函數 |
 |------|------|------|
 | 載入 CSV | `or_model/data_loader.py` | `ORDataStore.load()` |
-| 建成本矩陣 | `or_model/cost_matrix.py` | `build_problem()`, `_leg_between()` |
-| **求解** | `or_model/tsp_solver.py` | `solve_tsp()` |
-| 組裝輸出 | `or_model/optimizer.py` | `optimize_trip()` |
-
-**未使用 Gurobi / CPLEX。** 目前為自寫 TSP 求解（見第 5 節）。
+| 建 `c_ij` | `or_model/cost_matrix.py` | `build_problem()` |
+| 解 TSP | `or_model/tsp_solver.py` | `solve_tsp()` |
+| 輸出與檢查 | `or_model/optimizer.py` | `optimize_trip()` |
 
 ---
 
-## 4. 數學模型（Mathematical Formulation）
+## Demo Output Interpretation
 
-本專案將行程規劃建模為 **帶起終點的開放式 TSP（Open TSP）**：使用者已選定要去的景點，OR 決定**造訪順序**，使加權總成本最小，並在求解後檢查時間與預算。
+執行 `python run_or_demo.py` 後，JSON 主要欄位：
 
-> **預覽說明**：本節公式使用純文字程式碼區塊撰寫，在 Cursor / VS Code / GitHub 均可正常顯示（無需 LaTeX 外掛）。
-
-### 4.1 集合與索引
-
-| 符號 | 意義 |
+| 欄位 | 意義 |
 |------|------|
-| `V = {0, 1, …, n-1}` | 節點集（`n = 景點數 + 2`） |
-| `0` | 起點站 `__start__`（`start_station_id`） |
-| `1, …, n-2` | 使用者選定的景點 |
-| `n-1` | 終點站 `__end__`（`end_station_id`） |
-| `A` | 景點 ID 集合，`|A| = n - 2` |
+| `ordered_attraction_ids` | 建議造訪順序（景點 ID） |
+| `ordered_attraction_names` | 建議造訪順序（名稱） |
+| `legs` | 每一段移動（起訖、步行/捷運/等車、票價、路線） |
+| `totals.travel_time_min` | 實際估計**移動**時間加總 |
+| `totals.total_fare_yen` | **交通費**加總 |
+| `totals.objective_cost` | 目標函數 `Σ c_ij`（加權成本） |
+| `totals.total_time_min` | 移動 + 各景點**停留**時間 |
+| `status` | `optimal` / `optimal_with_violation` / `infeasible` |
+| `constraints.binding` | 違反項目：`"time"` 和/或 `"budget"` |
 
-### 4.2 參數（由 `data/OR_data/` 預先計算）
+### 範例解讀
 
-**`c_ij` 是什麼？**  
-對每一對節點 `(i, j)`，`c_ij` 表示「從 i 走到 j」這一段的**加權綜合成本**，由多種實際成本先分項計算，再依使用者權重加總而成。TSP 求解時比較的是 `c_ij`，不是單獨的時間或票價。
+若輸出：
 
-`c_ij` 由下列四類加總（詳見下方公式）：
-
-| 加總項 | 對應符號 | 內容 |
-|--------|----------|------|
-| 時間 | `w_t × T_ij` | 步行 + 捷運 + 等車 + 戶外懲罰 |
-| 票價 | `w_f × f_ij` | 該段捷運票價（日圓） |
-| 擁擠 | `w_c × crowd_ij × 60` | 起迄站平均擁擠分數 |
-| 下雨 | `R_ij` | 雨天步行額外懲罰（`avoid_rain` 時） |
-
-程式在 `cost_matrix.py` 為每對 `(i, j)` 預先算出：
-
-| 符號 | 意義 | 資料來源 |
-|------|------|----------|
-| `c_ij` | **目標弧成本** = 上表四項加總 | 見下方「弧成本分解」 |
-| `t_ij` | 實際移動時間（分鐘） | 步行 + 捷運 + 等車 + 懲罰 |
-| `f_ij` | 該段捷運票價（日圓） | `station_pair_fares` |
-| `d_k` | 在景點 k 的停留時間 | 使用者輸入 `stay_minutes` |
-| `T_max` | 行程時間上限 | `end_time − start_time` |
-| `B` | 票價預算上限 | `budget_yen` |
-| `K` | 轉乘次數偏好上限 | `max_transfers` |
-| `w_t, w_f, w_c` | 時間 / 票價 / 擁擠權重 | `preferences` |
-
-**弧成本分解**（與程式一致）：
-
-```text
-T_ij = walk_ij + metro_ij + wait_ij + outdoor_ij
-
-metro_ij = train_ij + transfer_ij + 12 * max(0, tc_ij - K)
-
-c_ij = w_t * T_ij + w_f * f_ij + w_c * crowd_ij * 60 + R_ij
+```json
+"ordered_attraction_names": [
+  "Shibuya Scramble Crossing",
+  "Kabukicho / Shinjuku Entertainment District",
+  "Ueno Zoological Gardens"
+]
 ```
 
-- `tc_ij`：該段轉乘次數（**軟性限制**：每超過 1 次轉乘加 12 分鐘，併入目標與 `t_ij`）
-- `crowd_ij`：起迄站平均擁擠分數（`station_crowd_by_time`）
-- `R_ij`：下雨時步行加權懲罰（`avoid_rain`）
-- 若 `(i, j)` 無可行捷運路徑，視為 `c_ij = +∞`（程式中以大數 `1e6` 表示）
+代表模型建議依序造訪：**澀谷 → 新宿歌舞伎町 → 上野動物園**。
 
-### 4.3 決策變數
+這個順序**不是**因為這三個景點「本身最推薦」，而是在給定起點（如 `G16` 上野）、終點、票價、等車、擁擠與雨天懲罰下，**加權移動成本 `Σ c_ij` 較低**的排序。
 
-```text
-x_ij = 1   若路徑直接由節點 i 走到節點 j
-x_ij = 0   否則
-
-∀ i, j ∈ V,  i ≠ j
-```
-
-（實作上不顯式建立 `x_ij` 的 MILP，而是以 TSP 窮舉 / 2-opt 求哈密頓路徑；數學上與下列模型等價。）
-
-### 4.4 優化問題
-
-**目標函數**
-
-```text
-minimize    Σ_{i∈V} Σ_{j∈V, j≠i}  c_ij · x_ij
-```
-
-其中每一段 `c_ij` 的組成見 **§4.2「弧成本分解」**（時間 + 票價 + 擁擠 + 下雨，加權合成一個數）。
-
-**subject to**
-
-```text
-(1)  Σ_{j∈V, j≠0}  x_0j  = 1                          （自起點出發一次）
-
-(2)  Σ_{i∈V, i≠n-1}  x_i,n-1  = 1                     （進入終點一次）
-
-(3)  Σ_{j∈V, j≠i}  x_ij  = 1                          ∀ i ∈ {1,…,n-2}
-     Σ_{k∈V, k≠i}  x_ki  = 1                          （每個景點恰進、恰出一次）
-
-(4)  Σ_{j∈V, j≠i}  x_ij  =  Σ_{k∈V, k≠i}  x_ki       ∀ i ∈ {1,…,n-2}
-                                                      （流量守恆）
-
-(5)  x_ij ∈ {0, 1}                                    ∀ i ≠ j
-```
-
-**時間與預算（求解後檢查；目前未併入 TSP 主問題）**
-
-```text
-(6)  Σ_{i,j}  t_ij · x_ij  +  Σ_{k∈A}  d_k  ≤  T_max   （總移動 + 停留）
-
-(7)  Σ_{i,j}  f_ij · x_ij  ≤  B                        （總票價）
-```
-
-若違反 (6) 或 (7)，回應中 `constraints.binding` 會標記 `"time"` 或 `"budget"`，`status` 為 `optimal_with_violation`。
-
-### 4.5 與程式實作的對應
-
-| 數學 | 程式 |
-|------|------|
-| 參數 `c_ij`, `t_ij`, `f_ij` | `or_model/cost_matrix.py` → `build_problem()` |
-| `min Σ c_ij x_ij` | `or_model/tsp_solver.py` → `solve_tsp()` |
-| 時間 / 預算檢查 (6)(7) | `or_model/optimizer.py` → `optimize_trip()` |
-
-> 若改接 **Gurobi**，可將第 4.4 節寫成 MILP，直接以 `x_ij` 為二元變數求解，並把 (6)(7) 改為求解中的硬約束。
+- **`legs`**：逐段列出從 `__start__` → 第一個景點 → … → `__end__` 的捷運與步行細節。  
+- **`totals.objective_cost`**：TSP 最小化的目標值（加權）。  
+- **`totals.travel_time_min`**：與使用者感受較接近的「路上時間」。  
+- **`status: optimal_with_violation`**：有最佳排序，但總時間或總預算超過設定；請看 `constraints.binding`。
 
 ---
 
-## 5. 求解邏輯與程式實作
+## 與前端串接
 
-### 5.1 問題類型
+### 請求格式
 
-**開放式 TSP（Open TSP）**：從起點站出發 → 造訪使用者選定的所有景點各一次 → 抵達終點站。  
-不從 801 個景點中再「選子集」（除非日後實作 `allow_skip_attractions`）。
+`schemas/trip_request.json`（JSON Schema + 範例）。
 
-節點定義：
+必填摘要：`trip_date`, `day_type`, `start_time`, `end_time`, `start_station_id`, `end_station_id`, `attractions[]`, `budget_yen`, `preferences`。
 
-```
-節點 0      = __start__（start_station_id）
-節點 1..n-2 = 使用者景點 P0001, P0003, ...
-節點 n-1    = __end__（end_station_id）
-```
+### 建議 API（尚未實作）
 
-### 5.2 弧成本（景點 i → 景點 j）
-
-程式對每一對節點計算一段 **leg**，並得到一個數 **`objective_cost`**，此值即數學模型中的 **`c_ij`**（與 §4.2 相同）。
-
-**Step 1：先加總「時間相關」分鐘數 → `T_ij`**
-
-```
-T_ij = 步行（出發側 + 抵達側，下雨時 × rain_mult）
-     + 捷運（in_train_time_min + transfer_time_min；超轉乘另 +12 分/次）
-     + [可選] 等車 avg_wait_time_min
-     + 戶外景點懲罰（prefer_indoor_on_rain）
-```
-
-**Step 2：再加權合成 `c_ij`（= 程式中的 objective_cost）**
-
-```
-c_ij = w_time × T_ij
-     + w_fare × fare_yen
-     + w_crowd × crowd_score × 60
-     + rain_penalty
-```
-
-預設權重：`time_weight=0.5`, `fare_weight=0.2`, `crowd_weight=0.3`（可由 request 覆寫）。  
-票價、擁擠、下雨**不**放進 `T_ij`，而是各自乘權重後與時間項**加在一起**，形成單一 `c_ij` 供 TSP 比較。
-
-求解後另算 **實際** `travel_time_min`、`total_fare_yen`，並與時間窗、預算比對（見 5.4）。
-
-### 5.3 TSP 求解器
-
-| 景點數（中間節點） | 方法 |
-|--------------------|------|
-| ≤ 8 | **精確解**：`itertools.permutations` 窮舉 |
-| > 8 | **啟發式**：最近鄰 + 2-opt |
-
-實作：`or_model/tsp_solver.py` → `solve_tsp()`。
-
-### 5.4 約束處理
-
-| 約束 | 類型 | 實作 |
-|------|------|------|
-| 時間窗 `start_time`–`end_time` | **硬檢查（求解後）** | 總移動 + 停留 ≤ 預算分鐘；違反則 `binding` 含 `"time"` |
-| 預算 `budget_yen` | **硬檢查（求解後）** | 總票價 ≤ 預算；違反則 `binding` 含 `"budget"` |
-| `max_transfers` | **軟性** | 每超過 1 次轉乘，`metro_time` **+12 分鐘**（啟發常數，非官方資料） |
-| 不可行弧 | **硬** | 無 route、零時間零票價等 → 該弧不建立，可能 `status: infeasible` |
-
-> **關於 +12 分鐘**：目前為實作時設定的懲罰係數，避免 `max_transfers=3` 時大量 OD 直接 infeasible。報告中應註明為假設，或改為 `preferences.extra_transfer_penalty_min` 可調參數。
-
-### 5.5 下雨偏好（`avoid_rain`）
-
-1. 以 `trip_date` 查 `weather_daily.csv`。
-2. 依 `rain_severity`、`rain_mm` 放大步行時間（`rain_mult`）。
-3. 若 `prefer_indoor_on_rain` 且為戶外類別（park、zoo 等），抵達該景點時加固定戶外懲罰（目前 15 分鐘）。
-
-此為**軟性偏好**，不是「絕對不戶外」。
-
----
-
-## 6. 與前端串接
-
-### 6.1 請求格式
-
-契約定義：`schemas/trip_request.json`（JSON Schema + `examples`）。
-
-**必填欄位摘要：**
-
-- `trip_date`, `day_type`（`weekday` | `holiday`）
-- `start_time`, `end_time`（`HH:MM`）
-- `start_station_id`, `end_station_id`（須出現在 `station_pair_routes` 的 291 站內）
-- `attractions[]`：`attraction_id`（`P0001` 格式）、`stay_minutes`
-- `budget_yen`
-- `preferences`：`time_weight`, `fare_weight`, `crowd_weight` 等
-
-### 6.2 建議 API（後端實作時）
-
-```
+```http
 POST /api/v1/itinerary/optimize
 Content-Type: application/json
-Body: trip_request（同上）
-
-200 OK
-Body: trip_response（見下方）
 ```
 
-目前 **尚未** 包 FastAPI；UI 可暫時：
+Body：同上 `trip_request`；Response：見下方 schema 範例。
 
-1. 將表單組成 JSON；
-2. 呼叫本機 Python `optimize_trip`；或
-3. 由後端包一層 HTTP。
+目前可：表單 → JSON → 本機 `optimize_trip()`；或由後端包 FastAPI。
 
-### 6.3 回應格式（OR → UI / AI）
-
-`optimize_trip()` 回傳 Python `dict`，主要欄位：
+### 回應格式（OR → UI / AI）
 
 ```json
 {
-  "request_id": "demo-001",
   "status": "optimal",
-  "solver": "exact",
   "ordered_attraction_ids": ["P0003", "P0008", "P0001"],
   "ordered_attraction_names": ["...", "...", "..."],
-  "legs": [
-    {
-      "from": "__start__",
-      "to": "P0003",
-      "from_station_id": "G16",
-      "to_station_id": "Z01",
-      "walk_time_min": 1.08,
-      "metro_time_min": 55.9,
-      "wait_time_min": 2.14,
-      "transfer_count": 4,
-      "fare_yen": 296,
-      "route_path": "G16→G15→...→Z01",
-      "total_leg_time_min": 62.15
-    }
-  ],
+  "legs": [{ "from": "__start__", "to": "P0003", "metro_time_min": 55.9, "fare_yen": 296, "route_path": "..." }],
   "totals": {
     "travel_time_min": 244.54,
     "stay_time_min": 210,
@@ -399,72 +416,66 @@ Body: trip_response（見下方）
     "budget_yen": 2500,
     "binding": [],
     "feasible": true
-  },
-  "meta": {
-    "day_type": "holiday",
-    "time_slot_used": "09:00",
-    "trip_date": "2024-06-15"
   }
 }
 ```
 
 | `status` | 意義 |
 |----------|------|
-| `optimal` | 已求解且時間/預算皆可行 |
-| `optimal_with_violation` | 有順序但超過時間或預算 |
-| `infeasible` | 無法建立必要弧（例如兩景點間無路） |
+| `optimal` | 有排序，且 post-solve 時間/預算皆通過 |
+| `optimal_with_violation` | 有排序，但超過時間或預算 |
+| `infeasible` | 無法建立必要弧（如兩點間無路） |
 
-正式版可另增 `schemas/trip_response.json` 與 request 對齊。
+### AI 層建議
 
-### 6.4 UI 實作檢查清單
-
-- [ ] `attraction_id` 必須存在於 `attractions.csv`
-- [ ] `start_station_id` / `end_station_id` 建議從 `station_info` 或 routes 涵蓋站點挑選
-- [ ] `day_type` 與實際假日邏輯一致（週末是否算 `holiday` 需團隊統一）
-- [ ] 權重建議加總為 1（非強制）
-- [ ] 收到結果後以 `ordered_attraction_ids` 順序顯示地圖/時間軸
-
-### 6.5 AI 層串接建議
-
-傳給 LLM 的內容建議包含：
-
-- 使用者原始 `preferences`（例如 `avoid_rain: true`）
-- OR 輸出的 `ordered_attraction_names`、`legs`、`totals`、`constraints.binding`
-
-Prompt 應明確要求：**解釋既有順序，不要自行改寫景點順序**，除非 `status` 為 `infeasible` 並建議使用者調整輸入。
+Prompt 應要求：**解釋 OR 輸出的順序，不要自行改寫 `ordered_attraction_ids`**，除非 `infeasible` 並建議使用者調整輸入。
 
 ---
 
-## 7. 常見問題
+## Current Status
 
-**Q: 為什麼不用 Gurobi？**  
-A: 目前問題建模為 TSP + 預先算好的成本矩陣，小規模用窮舉即可。若課程要求 MILP，可另寫 `x[i,j]` 二元變數 formulation 接 Gurobi，輸入輸出介面可沿用本 README 的 request/response。
+### Implemented
 
-**Q: 為什麼 `station_info` 186 站，routes 卻 291 站？**  
-A: routes 涵蓋較大路網；景點 `nearest_station_id` 可能在兩者皆有。以 **routes 表** 為準檢查站碼是否可路由。
+- [x] Load static Tokyo tourism and transit datasets（`data/OR_data/`）
+- [x] Build pairwise leg cost matrix `c_ij`
+- [x] Solve **Open TSP** for user-selected attractions
+- [x] Output ordered itinerary and leg-level details（時間、票價、轉乘、路徑）
+- [x] User preference weights：`time_weight`, `fare_weight`, `crowd_weight`
+- [x] Rain-related penalty when `avoid_rain` is enabled
+- [x] Post-solve feasibility checks for total time and budget
+- [x] Local demo：`run_or_demo.py`
 
-**Q: 時段會動態更新嗎？**  
-A: 目前用 `start_time` 對應單一 `time_slot`（例如 09:00 → slot `09:00`）查等車/擁擠，**不會**隨行程推進逐段更新 slot。進階版可做時間軸模擬。
+### Not Implemented Yet / Future Work
 
-**Q: `data_quality_report.md` 提到 `station_edges_by_time.csv`？**  
-A: 本資料夾目前**沒有**該檔；站間時間以 `station_pair_routes.csv` 為準。
+- [ ] Web API endpoint（e.g. FastAPI）
+- [ ] Frontend integration
+- [ ] Dynamic time-slot update after each leg
+- [ ] Real-time transit API
+- [ ] Real-time weather API
+- [ ] Attraction selection from full catalog or skipping attractions
+- [ ] Formal MILP solver（Gurobi / OR-Tools）with `x_ij` variables
+- [ ] `schemas/trip_response.json`
+- [ ] More realistic walking and transfer modeling；configurable transfer penalty
 
 ---
 
-## 8. 後續可改進項目
+## 常見問題（FAQ）
 
-- [ ] `schemas/trip_response.json` 正式化
-- [ ] FastAPI `/optimize` endpoint
-- [ ] `max_transfers` 改可調軟懲罰或切換硬限制
-- [ ] `allow_skip_attractions`：超時時可省略非必訪景點
-- [ ] 依行程推進動態更新 `time_slot`
-- [ ] 選點 + 路徑（Orienteering）而非僅排順序
-- [ ] 接 Gurobi / OR-Tools 作為可選求解後端
+**Q: 為什麼 `station_info` 186 站，`station_pair_routes` 卻 291 站？**  
+A: Routes 涵蓋較大路網；站碼能否路由以 **routes 表** 為準。
+
+**Q: `max_transfers` 的 +12 分鐘是什麼？**  
+A: 超過偏好轉乘次數時的**軟性懲罰**（啟發常數，非官方轉乘時間）。
+
+**Q: 會隨行程更新等車/擁擠的時段嗎？**  
+A: 目前否；全程使用 `start_time` 對應的單一 `time_slot`。
 
 ---
 
-## 9. 相關文件
+## 相關文件
 
-- 欄位中文說明：`數據說明/data_explain.txt`
-- 資料品質：`data/OR_data/data_quality_report.md`
-- 請求 Schema：`schemas/trip_request.json`
+| 文件 | 說明 |
+|------|------|
+| `數據說明/data_explain.txt` | 各 CSV 欄位中文說明 |
+| `data/OR_data/data_quality_report.md` | 資料來源、NA、proxy |
+| `schemas/trip_request.json` | UI → OR 請求 Schema |
